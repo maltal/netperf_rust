@@ -128,7 +128,7 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
                 }
             }
             "-V" => {
-                println!("rust_netperf version 0.1.1 (parity with netperf 2.6.0)");
+                println!("rust_netperf version {} (parity with netperf 2.6.0)", env!("CARGO_PKG_VERSION"));
                 return None;
             }
             "-h" | "--help" => {
