@@ -151,6 +151,36 @@ fn handle_client(stream: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
+/// How long the server waits for the client to open the data connection
+/// after sending it the data port. Without a limit, a client that never
+/// connects would hold its handler thread and connection slot forever.
+const DATA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Accepts one connection on `listener`, giving up with `TimedOut` once
+/// `timeout` has passed. The returned stream is in blocking mode.
+fn accept_data_connection(listener: &TcpListener, timeout: Duration) -> std::io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "client did not open the data connection in time",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::io::Result<()> {
     let tcp_req = TcpStreamRequest::from_spec_data(&req.test_specific_data);
 
@@ -174,7 +204,7 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     send_response(control_stream, &res)?;
 
     // Accept data connection
-    let (mut data_stream, _) = data_listener.accept()?;
+    let mut data_stream = accept_data_connection(&data_listener, DATA_ACCEPT_TIMEOUT)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -266,7 +296,7 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     send_response(control_stream, &res)?;
 
-    let (mut data_stream, _) = data_listener.accept()?;
+    let mut data_stream = accept_data_connection(&data_listener, DATA_ACCEPT_TIMEOUT)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -528,7 +558,7 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     send_response(control_stream, &res)?;
 
-    let (mut data_stream, _) = data_listener.accept()?;
+    let mut data_stream = accept_data_connection(&data_listener, DATA_ACCEPT_TIMEOUT)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -759,6 +789,34 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_accept_data_connection_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        let err = accept_data_connection(&listener, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_accept_data_connection_accepts_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || TcpStream::connect(addr).unwrap());
+        let stream = accept_data_connection(&listener, Duration::from_secs(5)).unwrap();
+        // The accepted stream must be blocking so the data loops behave as before.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let e = (&stream).read(&mut buf).unwrap_err();
+        assert!(matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        drop(client.join().unwrap());
+    }
 
     #[test]
     fn test_create_listener() {
