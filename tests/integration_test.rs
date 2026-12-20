@@ -132,3 +132,30 @@ fn test_tcp_cc() {
     let _server = NetserverRust::start();
     run_netperf(&["-H", "localhost", "-l", "1", "-t", "TCP_CC"]);
 }
+
+/// Regression test for issue #1: clients that request a test and never open
+/// the data connection must not keep their connection slots forever.
+#[test]
+fn test_abandoned_requests_release_slots() {
+    use netperf_rust::{DO_TCP_STREAM, NetperfRequest, recv_response, send_request};
+
+    let _guard = match TEST_MUTEX.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let _server = NetserverRust::start();
+
+    // Fill all 64 server slots with requests whose data port is never used.
+    let mut req = NetperfRequest::default();
+    req.request_type = DO_TCP_STREAM;
+    for _ in 0..64 {
+        let mut control = TcpStream::connect(format!("localhost:{}", NetserverRust::BIND_PORT))
+            .expect("connect to netserver");
+        send_request(&mut control, &req).expect("send request");
+        recv_response(&mut control).expect("receive response");
+    }
+
+    // The server gives up on each data connection after 10 s; leave some margin.
+    thread::sleep(Duration::from_secs(12));
+    run_netperf(&["-H", "localhost", "-l", "1", "-t", "TCP_RR"]);
+}
