@@ -428,7 +428,9 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     // Set up data connection
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     let data_port = data_listener.local_addr()?.port();
 
@@ -527,7 +529,9 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     let tcp_req = TcpRrRequest::from_spec_data(&req.test_specific_data);
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     let data_port = data_listener.local_addr()?.port();
 
@@ -793,7 +797,9 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     let tcp_req = TcpStreamRequest::from_spec_data(&req.test_specific_data);
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     let data_port = data_listener.local_addr()?.port();
 
@@ -879,7 +885,9 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
     let client_ip = control_stream.peer_addr()?.ip();
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     data_listener.set_nonblocking(true)?;
     let data_port = data_listener.local_addr()?.port();
@@ -984,7 +992,9 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     let client_ip = control_stream.peer_addr()?.ip();
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     data_listener.set_nonblocking(true)?;
     let data_port = data_listener.local_addr()?.port();
