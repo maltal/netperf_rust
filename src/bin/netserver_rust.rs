@@ -270,16 +270,32 @@ fn handle_client(stream: &mut TcpStream) -> std::io::Result<()> {
 /// connects would hold its handler thread and connection slot forever.
 const DATA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Accepts one connection on `listener`, giving up with `TimedOut` once
-/// `timeout` has passed. The returned stream is in blocking mode.
-fn accept_data_connection(listener: &TcpListener, timeout: Duration) -> std::io::Result<TcpStream> {
+/// True if `addr` is on the same host as the client's control connection.
+/// Data connections and datagrams from any other address are ignored, so a
+/// third party can't hijack a test or use the server to send traffic to
+/// someone else. IPv4-mapped IPv6 addresses count as their IPv4 form.
+fn from_client(addr: &SocketAddr, client_ip: IpAddr) -> bool {
+    addr.ip().to_canonical() == client_ip.to_canonical()
+}
+
+/// Accepts one connection from `client_ip` on `listener`, giving up with
+/// `TimedOut` once `timeout` has passed. Connections from other addresses
+/// are closed. The returned stream is in blocking mode.
+fn accept_data_connection(
+    listener: &TcpListener,
+    client_ip: IpAddr,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     loop {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, addr)) if from_client(&addr, client_ip) => {
                 stream.set_nonblocking(false)?;
                 return Ok(stream);
+            }
+            Ok((_stranger, addr)) => {
+                eprintln!("Ignoring data connection from unexpected address {}", addr);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
@@ -318,7 +334,8 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     send_response(control_stream, &res)?;
 
     // Accept data connection
-    let mut data_stream = accept_data_connection(&data_listener, DATA_ACCEPT_TIMEOUT)?;
+    let client_ip = control_stream.peer_addr()?.ip();
+    let mut data_stream = accept_data_connection(&data_listener, client_ip, DATA_ACCEPT_TIMEOUT)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -410,7 +427,8 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     send_response(control_stream, &res)?;
 
-    let mut data_stream = accept_data_connection(&data_listener, DATA_ACCEPT_TIMEOUT)?;
+    let client_ip = control_stream.peer_addr()?.ip();
+    let mut data_stream = accept_data_connection(&data_listener, client_ip, DATA_ACCEPT_TIMEOUT)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -485,6 +503,7 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
 fn handle_udp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::io::Result<()> {
     let udp_req = UdpStreamRequest::from_spec_data(&req.test_specific_data);
+    let client_ip = control_stream.peer_addr()?.ip();
 
     let bind_addr = if udp_req.ipfamily == NF_INET6 {
         "[::]:0"
@@ -521,6 +540,7 @@ fn handle_udp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     while start.elapsed() < test_duration {
         match udp_socket.recv_from(&mut buf) {
+            Ok((_, addr)) if !from_client(&addr, client_ip) => continue,
             Ok((n, _addr)) => {
                 bytes_received += n as u64;
                 messages_recvd += 1;
@@ -562,6 +582,7 @@ fn handle_udp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
 fn handle_udp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::io::Result<()> {
     let udp_req = UdpRrRequest::from_spec_data(&req.test_specific_data);
+    let client_ip = control_stream.peer_addr()?.ip();
 
     let bind_addr = if udp_req.ipfamily == NF_INET6 {
         "[::]:0"
@@ -612,6 +633,7 @@ fn handle_udp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     while start.elapsed() < test_duration {
         // Read request
         match udp_socket.recv_from(&mut buf) {
+            Ok((_, addr)) if !from_client(&addr, client_ip) => continue,
             Ok((n, addr)) => {
                 if n >= req_size {
                     // Send response
@@ -672,7 +694,8 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     send_response(control_stream, &res)?;
 
-    let mut data_stream = accept_data_connection(&data_listener, DATA_ACCEPT_TIMEOUT)?;
+    let client_ip = control_stream.peer_addr()?.ip();
+    let mut data_stream = accept_data_connection(&data_listener, client_ip, DATA_ACCEPT_TIMEOUT)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -732,6 +755,7 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
 fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::io::Result<()> {
     let tcp_req = TcpRrRequest::from_spec_data(&req.test_specific_data);
+    let client_ip = control_stream.peer_addr()?.ip();
 
     let local_addr = control_stream.local_addr()?;
     let bind_addr = SocketAddr::new(local_addr.ip(), 0);
@@ -776,7 +800,7 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
 
     while start.elapsed() < test_duration {
         // TCP_CRR accepts a new connection for EACH transaction
-        let (mut data_stream, _) = match data_listener.accept() {
+        let (mut data_stream, addr) = match data_listener.accept() {
             Ok(s) => s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
@@ -784,6 +808,9 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
             }
             Err(_) => break,
         };
+        if !from_client(&addr, client_ip) {
+            continue;
+        }
         let _ = apply_tcp_options(
             &data_stream,
             tcp_req.send_buf_size,
@@ -833,6 +860,7 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
 
 fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::io::Result<()> {
     let tcp_req = TcpCcRequest::from_spec_data(&req.test_specific_data);
+    let client_ip = control_stream.peer_addr()?.ip();
 
     let local_addr = control_stream.local_addr()?;
     let bind_addr = SocketAddr::new(local_addr.ip(), 0);
@@ -864,7 +892,7 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     while start.elapsed() < test_duration {
         // TCP_CC accepts and closes immediately
-        let (data_stream, _) = match data_listener.accept() {
+        let (data_stream, addr) = match data_listener.accept() {
             Ok(s) => s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
@@ -872,6 +900,9 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
             }
             Err(_) => break,
         };
+        if !from_client(&addr, client_ip) {
+            continue;
+        }
         let _ = apply_tcp_options(
             &data_stream,
             tcp_req.send_buf_size,
@@ -908,9 +939,13 @@ mod tests {
     fn test_accept_data_connection_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let start = Instant::now();
-        let err = accept_data_connection(&listener, Duration::from_millis(200))
-            .err()
-            .expect("should time out");
+        let err = accept_data_connection(
+            &listener,
+            "127.0.0.1".parse().unwrap(),
+            Duration::from_millis(200),
+        )
+        .err()
+        .expect("should time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
     }
@@ -920,7 +955,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = thread::spawn(move || TcpStream::connect(addr).unwrap());
-        let stream = accept_data_connection(&listener, Duration::from_secs(5)).unwrap();
+        let stream = accept_data_connection(
+            &listener,
+            "127.0.0.1".parse().unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         // The accepted stream must be blocking so the data loops behave as before.
         stream
             .set_read_timeout(Some(Duration::from_millis(50)))
@@ -1009,6 +1049,37 @@ mod tests {
         send_request(&mut client, &req).unwrap();
         let got = recv_request_within(&mut server, Duration::from_secs(5)).unwrap();
         assert_eq!(got.request_type, DO_TCP_RR);
+    }
+
+    #[test]
+    fn test_from_client_matches_same_host_only() {
+        let client: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(from_client(&"198.51.100.7:4000".parse().unwrap(), client));
+        assert!(from_client(
+            &"[::ffff:198.51.100.7]:4000".parse().unwrap(),
+            client
+        ));
+        assert!(!from_client(&"203.0.113.9:4000".parse().unwrap(), client));
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        assert!(from_client(&"198.51.100.7:4000".parse().unwrap(), mapped));
+    }
+
+    #[test]
+    fn test_accept_data_connection_ignores_other_hosts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The local connection doesn't come from the expected client, so it
+        // is dropped and the accept times out.
+        let stranger = thread::spawn(move || TcpStream::connect(addr).unwrap());
+        let err = accept_data_connection(
+            &listener,
+            "192.0.2.1".parse().unwrap(),
+            Duration::from_millis(300),
+        )
+        .err()
+        .expect("should time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(stranger.join().unwrap());
     }
 
     #[test]
