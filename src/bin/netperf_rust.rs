@@ -1,7 +1,7 @@
 use netperf_rust::*;
 use std::env;
 use std::io::{Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -280,6 +280,23 @@ fn run_test(opts: TestOptions) -> std::io::Result<()> {
     }
 }
 
+/// The server's address for the data connection: the same IP the control
+/// connection reached, with the port the server offered. Reusing the control
+/// connection's IP (rather than looking the host name up again) means the
+/// data traffic comes from the same client address, which the server checks.
+fn data_address(control_stream: &TcpStream, data_port: i32) -> std::io::Result<SocketAddr> {
+    let port = u16::try_from(data_port)
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("server sent invalid data port {}", data_port),
+            )
+        })?;
+    Ok(SocketAddr::new(control_stream.peer_addr()?.ip(), port))
+}
+
 fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
     let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
     println!("Connected to control port on {}", opts.host);
@@ -312,8 +329,9 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
     let tcp_res = TcpStreamResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = tcp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to data port {}", data_port);
-    let mut data_stream = TcpStream::connect(format!("{}:{}", opts.host, data_port))?;
+    let mut data_stream = TcpStream::connect(data_addr)?;
     apply_tcp_options(
         &data_stream,
         opts.local_send_buf,
@@ -393,8 +411,9 @@ fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
     let tcp_res = TcpRrResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = tcp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to data port {}", data_port);
-    let mut data_stream = TcpStream::connect(format!("{}:{}", opts.host, data_port))?;
+    let mut data_stream = TcpStream::connect(data_addr)?;
     apply_tcp_options(
         &data_stream,
         opts.local_send_buf,
@@ -482,14 +501,14 @@ fn run_udp_stream(opts: &TestOptions) -> std::io::Result<()> {
     let udp_res = UdpStreamResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = udp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to UDP data port {}", data_port);
-    let bind_addr = if opts.ipfamily == NF_INET6 {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
+    let bind_addr = match data_addr.ip() {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
     };
     let udp_socket = UdpSocket::bind(bind_addr)?;
-    udp_socket.connect(format!("{}:{}", opts.host, data_port))?;
+    udp_socket.connect(data_addr)?;
     apply_udp_options(&udp_socket, opts.local_send_buf, opts.local_recv_buf)?;
 
     let start = Instant::now();
@@ -567,14 +586,14 @@ fn run_udp_rr(opts: &TestOptions) -> std::io::Result<()> {
     let udp_res = UdpRrResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = udp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to UDP data port {}", data_port);
-    let bind_addr = if opts.ipfamily == NF_INET6 {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
+    let bind_addr = match data_addr.ip() {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
     };
     let udp_socket = UdpSocket::bind(bind_addr)?;
-    udp_socket.connect(format!("{}:{}", opts.host, data_port))?;
+    udp_socket.connect(data_addr)?;
     apply_udp_options(&udp_socket, opts.local_send_buf, opts.local_recv_buf)?;
     udp_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
 
@@ -657,8 +676,9 @@ fn run_tcp_maerts(opts: &TestOptions) -> std::io::Result<()> {
     let tcp_res = TcpStreamResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = tcp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to data port {}", data_port);
-    let mut data_stream = TcpStream::connect(format!("{}:{}", opts.host, data_port))?;
+    let mut data_stream = TcpStream::connect(data_addr)?;
     apply_tcp_options(
         &data_stream,
         opts.local_send_buf,
@@ -744,6 +764,7 @@ fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
     let tcp_res = TcpRrResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = tcp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Target data port {}", data_port);
 
     let start = Instant::now();
@@ -753,7 +774,7 @@ fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
     let test_duration = Duration::from_secs(opts.duration as u64);
     while start.elapsed() < test_duration {
         // TCP_CRR: Connect, Request, Response, Close
-        let mut data_stream = match TcpStream::connect(format!("{}:{}", opts.host, data_port)) {
+        let mut data_stream = match TcpStream::connect(data_addr) {
             Ok(s) => s,
             Err(_) => {
                 thread::sleep(Duration::from_millis(1));
@@ -841,6 +862,7 @@ fn run_tcp_cc(opts: &TestOptions) -> std::io::Result<()> {
     let tcp_res = TcpCcResponse::from_spec_data(&res.test_specific_data);
 
     let data_port = tcp_res.data_port_number;
+    let data_addr = data_address(&control_stream, data_port)?;
     println!("Target data port {}", data_port);
 
     let start = Instant::now();
@@ -849,7 +871,7 @@ fn run_tcp_cc(opts: &TestOptions) -> std::io::Result<()> {
     let test_duration = Duration::from_secs(opts.duration as u64);
     while start.elapsed() < test_duration {
         // TCP_CC: Connect, Close
-        let data_stream = match TcpStream::connect(format!("{}:{}", opts.host, data_port)) {
+        let data_stream = match TcpStream::connect(data_addr) {
             Ok(s) => s,
             Err(_) => {
                 thread::sleep(Duration::from_millis(1));

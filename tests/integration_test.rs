@@ -200,3 +200,128 @@ fn test_idle_connections_capped_per_ip() {
     thread::sleep(Duration::from_millis(300));
     run_netperf(&["-H", "localhost", "-l", "1", "-t", "TCP_RR"]);
 }
+
+/// Opens a control connection to the test server from 127.0.0.1, sends
+/// `req` and returns the connection with the server's response.
+#[cfg(target_os = "linux")]
+fn start_raw_test(
+    req: &netperf_rust::NetperfRequest,
+) -> (TcpStream, netperf_rust::NetperfResponse) {
+    let mut control =
+        TcpStream::connect(("127.0.0.1", NetserverRust::BIND_PORT)).expect("connect to netserver");
+    netperf_rust::send_request(&mut control, req).expect("send request");
+    let res = netperf_rust::recv_response(&mut control).expect("receive response");
+    (control, res)
+}
+
+/// Regression test for issue #3: UDP_RR must not answer datagrams from a
+/// host other than the client, or it can be used to flood a third party.
+/// Linux only, because it sends from 127.0.0.2.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_udp_rr_ignores_other_hosts() {
+    use netperf_rust::*;
+    use std::net::UdpSocket;
+
+    let _guard = match TEST_MUTEX.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let _server = NetserverRust::start();
+
+    let udp_req = UdpRrRequest {
+        request_size: 1,
+        response_size: 60000,
+        test_length: 3,
+        ipfamily: NF_INET,
+        ..Default::default()
+    };
+    let mut req = NetperfRequest::default();
+    req.request_type = DO_UDP_RR;
+    req.test_specific_data = udp_req.to_spec_data();
+    let (_control, res) = start_raw_test(&req);
+    let port = UdpRrResponse::from_spec_data(&res.test_specific_data).data_port_number as u16;
+
+    let mut buf = vec![0u8; 65536];
+
+    // A datagram from another address gets no reply.
+    let stranger = UdpSocket::bind("127.0.0.2:0").expect("bind 127.0.0.2");
+    stranger
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    stranger.send_to(b"x", ("127.0.0.1", port)).unwrap();
+    assert!(
+        stranger.recv_from(&mut buf).is_err(),
+        "server answered a datagram from a third party"
+    );
+
+    // The real client still gets its response.
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.send_to(b"x", ("127.0.0.1", port)).unwrap();
+    let (n, _) = client.recv_from(&mut buf).expect("client gets a response");
+    assert_eq!(n, 60000);
+}
+
+/// Regression test for issue #4: a third party can't take over a test's
+/// data connection. Linux only, because it connects from 127.0.0.2.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_data_port_ignores_other_hosts() {
+    use netperf_rust::*;
+    use std::io::{Read, Write};
+
+    let _guard = match TEST_MUTEX.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let _server = NetserverRust::start();
+
+    let rr_req = TcpRrRequest {
+        request_size: 4,
+        response_size: 4,
+        test_length: 3,
+        ipfamily: NF_INET,
+        ..Default::default()
+    };
+    let mut req = NetperfRequest::default();
+    req.request_type = DO_TCP_RR;
+    req.test_specific_data = rr_req.to_spec_data();
+    let (_control, res) = start_raw_test(&req);
+    let port = TcpRrResponse::from_spec_data(&res.test_specific_data).data_port_number as u16;
+
+    // The server drops a connection from another address.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket
+        .bind(
+            &"127.0.0.2:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .expect("bind 127.0.0.2");
+    socket
+        .connect(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
+        .unwrap();
+    let mut stranger: TcpStream = socket.into();
+    stranger
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stranger.write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    match stranger.read(&mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("third party was served: {:?}", other),
+    }
+
+    // The real client is still accepted and served.
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.write_all(b"ping").unwrap();
+    client.read_exact(&mut buf).expect("client gets a response");
+}
