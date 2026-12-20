@@ -145,10 +145,11 @@ fn test_abandoned_requests_release_slots() {
     };
     let _server = NetserverRust::start();
 
-    // Fill all 64 server slots with requests whose data port is never used.
+    // Fill every slot this client IP may use (8) with requests whose data
+    // port is never used.
     let mut req = NetperfRequest::default();
     req.request_type = DO_TCP_STREAM;
-    for _ in 0..64 {
+    for _ in 0..8 {
         let mut control = TcpStream::connect(format!("localhost:{}", NetserverRust::BIND_PORT))
             .expect("connect to netserver");
         send_request(&mut control, &req).expect("send request");
@@ -157,5 +158,45 @@ fn test_abandoned_requests_release_slots() {
 
     // The server gives up on each data connection after 10 s; leave some margin.
     thread::sleep(Duration::from_secs(12));
+    run_netperf(&["-H", "localhost", "-l", "1", "-t", "TCP_RR"]);
+}
+
+/// Regression test for issue #2: one host can't take every server slot by
+/// opening idle control connections, and closed ones free their slot.
+#[test]
+fn test_idle_connections_capped_per_ip() {
+    use std::io::Read;
+
+    let _guard = match TEST_MUTEX.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let _server = NetserverRust::start();
+    let addr = format!("localhost:{}", NetserverRust::BIND_PORT);
+
+    // Hold the 8 slots allowed for one IP with connections that send nothing.
+    let idle: Vec<TcpStream> = (0..8)
+        .map(|_| TcpStream::connect(&addr).expect("connect to netserver"))
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+
+    // A ninth connection from the same IP is closed straight away.
+    let mut extra = TcpStream::connect(&addr).expect("connect to netserver");
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 1];
+    match extra.read(&mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!(
+            "expected the extra connection to be closed, got {:?}",
+            other
+        ),
+    }
+
+    // Closing the idle connections frees their slots for real clients.
+    drop(idle);
+    thread::sleep(Duration::from_millis(300));
     run_netperf(&["-H", "localhost", "-l", "1", "-t", "TCP_RR"]);
 }
