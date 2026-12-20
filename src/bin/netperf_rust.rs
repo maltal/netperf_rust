@@ -466,7 +466,12 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // The server closes the data connection when it ends a test
+                // early (for example on shutdown); still fetch the results.
+                println!("Data connection closed early: {}", e);
+                break;
+            }
         }
     }
     drop(data_stream); // Close data connection

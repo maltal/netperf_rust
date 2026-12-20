@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn main() -> std::io::Result<()> {
@@ -30,37 +31,72 @@ fn main() -> std::io::Result<()> {
 
     let limiter = ConnectionLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut stream) => {
-                let peer_ip = match stream.peer_addr() {
-                    Ok(addr) => addr.ip(),
-                    Err(e) => {
-                        eprintln!("Error reading peer address: {}", e);
-                        continue;
-                    }
-                };
-                let Some(slot) = limiter.try_acquire(peer_ip) else {
-                    eprintln!("Connection limit reached, rejecting client {}", peer_ip);
-                    continue;
-                };
+    if let Err(e) = ctrlc::set_handler(|| SHUTDOWN.store(true, Ordering::SeqCst)) {
+        eprintln!("Warning: can't handle Ctrl-C/SIGTERM: {}", e);
+    }
+    // Poll for connections so a shutdown request is noticed promptly.
+    listener.set_nonblocking(true)?;
 
-                thread::spawn(move || {
-                    // Held until the thread ends, even if the handler panics.
-                    let _slot = slot;
-                    if let Err(e) = handle_client(&mut stream) {
-                        eprintln!("Error handling client: {}", e);
-                    }
-                });
+    while !shutting_down() {
+        let (mut stream, peer) = match listener.accept() {
+            Ok(conn) => conn,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
             }
             Err(e) => {
                 eprintln!("Error accepting connection: {}", e);
+                continue;
             }
+        };
+        let peer_ip = peer.ip();
+        let Some(slot) = limiter.try_acquire(peer_ip) else {
+            eprintln!("Connection limit reached, rejecting client {}", peer_ip);
+            continue;
+        };
+        // Some platforms hand out accepted sockets in non-blocking mode.
+        if let Err(e) = stream.set_nonblocking(false) {
+            eprintln!("Error setting up connection from {}: {}", peer_ip, e);
+            continue;
         }
+
+        thread::spawn(move || {
+            // Held until the thread ends, even if the handler panics.
+            let _slot = slot;
+            if let Err(e) = handle_client(&mut stream) {
+                eprintln!("Error handling client: {}", e);
+            }
+        });
+    }
+
+    drop(listener);
+    println!("Shutting down: no longer accepting clients");
+    // Running tests stop early and send their results; give them a moment.
+    let deadline = Instant::now() + SHUTDOWN_GRACE_PERIOD;
+    while limiter.active() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let remaining = limiter.active();
+    if remaining > 0 {
+        println!("Closing {} unfinished connection(s)", remaining);
     }
 
     Ok(())
 }
+
+/// Set by Ctrl-C or SIGTERM. The server stops accepting clients, running
+/// tests end early, and the process exits once they finish or the grace
+/// period runs out.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+fn shutting_down() -> bool {
+    SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// How often the accept loop checks for a shutdown request.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a shutdown waits for running tests to report their results.
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 /// Most control connections served at once.
 const MAX_CONNECTIONS: usize = 64;
@@ -104,6 +140,11 @@ impl ConnectionLimiter {
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionCounts> {
         // The counts stay consistent even if a holder panicked.
         self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Number of connections being served now.
+    fn active(&self) -> usize {
+        self.lock().total
     }
 
     fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionSlot> {
@@ -249,7 +290,7 @@ fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 }
 
 fn handle_client(stream: &mut TcpStream) -> std::io::Result<()> {
-    loop {
+    while !shutting_down() {
         let req = match recv_request_within(stream, CONTROL_REQUEST_TIMEOUT) {
             Ok(req) => req,
             Err(_) => return Ok(()), // Connection closed
@@ -284,6 +325,7 @@ fn handle_client(stream: &mut TcpStream) -> std::io::Result<()> {
             }
         }
     }
+    Ok(())
 }
 
 /// How long the server waits for the client to open the data connection
@@ -319,6 +361,12 @@ fn accept_data_connection(
                 eprintln!("Ignoring data connection from unexpected address {}", addr);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if shutting_down() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "server is shutting down",
+                    ));
+                }
                 if Instant::now() >= deadline {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -384,7 +432,7 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     data_stream.set_read_timeout(Some(Duration::from_millis(500)))?;
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         match data_stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -400,6 +448,10 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
             Err(e) => return Err(e),
         }
     }
+
+    // Close the data connection now: if the test ended early (shutdown),
+    // this tells the client to stop sending and ask for results.
+    drop(data_stream);
 
     let elapsed = start.elapsed().as_secs_f32();
     println!(
@@ -480,7 +532,7 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
         Duration::from_secs(10)
     };
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         // Read request
         let mut read = 0;
         while read < req_size {
@@ -501,6 +553,10 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
         }
         trans_received += 1;
     }
+
+    // Close the data connection now: if the test ended early (shutdown),
+    // this tells the client to stop sending and ask for results.
+    drop(data_stream);
 
     let elapsed = start.elapsed().as_secs_f32();
 
@@ -556,7 +612,7 @@ fn handle_udp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     udp_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         match udp_socket.recv_from(&mut buf) {
             Ok((_, addr)) if !from_client(&addr, client_ip) => continue,
             Ok((n, _addr)) => {
@@ -645,7 +701,7 @@ fn handle_udp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     udp_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         // Read request
         match udp_socket.recv_from(&mut buf) {
             Ok((_, addr)) if !from_client(&addr, client_ip) => continue,
@@ -736,7 +792,7 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
         Duration::from_secs(10)
     };
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         match data_stream.write(&buf) {
             Ok(n) => {
                 bytes_sent += n as u64;
@@ -746,6 +802,10 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
             Err(_) => break,
         }
     }
+
+    // Close the data connection now: if the test ended early (shutdown),
+    // this tells the client to stop sending and ask for results.
+    drop(data_stream);
 
     let elapsed = start.elapsed().as_secs_f32();
 
@@ -813,7 +873,7 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
         Duration::from_secs(10)
     };
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         // TCP_CRR accepts a new connection for EACH transaction
         let (mut data_stream, addr) = match data_listener.accept() {
             Ok(s) => s,
@@ -905,7 +965,7 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
         Duration::from_secs(10)
     };
 
-    while start.elapsed() < test_duration {
+    while start.elapsed() < test_duration && !shutting_down() {
         // TCP_CC accepts and closes immediately
         let (data_stream, addr) = match data_listener.accept() {
             Ok(s) => s,

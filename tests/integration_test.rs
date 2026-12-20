@@ -325,3 +325,68 @@ fn test_data_port_ignores_other_hosts() {
     client.write_all(b"ping").unwrap();
     client.read_exact(&mut buf).expect("client gets a response");
 }
+
+/// Issue #6: on SIGTERM the server stops accepting clients, ends running
+/// tests early so their clients still get results, and exits cleanly.
+#[cfg(unix)]
+#[test]
+fn test_graceful_shutdown_on_sigterm() {
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let _guard = match TEST_MUTEX.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let mut server = NetserverRust::start();
+
+    // Two long tests that would otherwise run for 20 seconds.
+    let clients: Vec<_> = ["TCP_STREAM", "TCP_RR"]
+        .iter()
+        .map(|test| {
+            Command::new(env!("CARGO_BIN_EXE_netperf_rust"))
+                .args(["-H", "localhost", "-l", "20", "-t", test])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start netperf")
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(1500));
+
+    let pid = server.child.id().to_string();
+    let started = Instant::now();
+    let status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(status.success());
+
+    // The server exits cleanly well before the tests would have finished.
+    let exit = loop {
+        if let Some(exit) = server.child.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "server didn't exit after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(exit.success(), "server exited with {}", exit);
+
+    // Each client still received its results.
+    for client in clients {
+        let out = client.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("requesting results"),
+            "client failed: {}\n{}",
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !stdout.contains("Unexpected results type"),
+            "client got no results: {}",
+            stdout
+        );
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
