@@ -220,6 +220,15 @@ pub type UdpRrRequest = TcpRrRequest;
 pub type UdpRrResponse = TcpRrResponse;
 pub type UdpRrResults = TcpRrResults;
 
+/// Largest socket buffer size applied, whether asked for on the command line
+/// or by a remote client.
+pub const MAX_SOCKET_BUFFER: i32 = 64 * 1024 * 1024;
+
+/// Clamps a requested socket buffer size; 0 or less means "leave the default".
+fn buffer_size(requested: i32) -> Option<usize> {
+    (requested > 0).then(|| requested.min(MAX_SOCKET_BUFFER) as usize)
+}
+
 pub fn apply_tcp_options(
     stream: &TcpStream,
     send_buf: i32,
@@ -227,11 +236,11 @@ pub fn apply_tcp_options(
     no_delay: i32,
 ) -> std::io::Result<()> {
     let sock = SockRef::from(stream);
-    if send_buf > 0 {
-        let _ = sock.set_send_buffer_size(send_buf as usize);
+    if let Some(size) = buffer_size(send_buf) {
+        let _ = sock.set_send_buffer_size(size);
     }
-    if recv_buf > 0 {
-        let _ = sock.set_recv_buffer_size(recv_buf as usize);
+    if let Some(size) = buffer_size(recv_buf) {
+        let _ = sock.set_recv_buffer_size(size);
     }
     if no_delay >= 0 {
         let _ = stream.set_nodelay(no_delay != 0);
@@ -241,11 +250,11 @@ pub fn apply_tcp_options(
 
 pub fn apply_udp_options(socket: &UdpSocket, send_buf: i32, recv_buf: i32) -> std::io::Result<()> {
     let sock = SockRef::from(socket);
-    if send_buf > 0 {
-        let _ = sock.set_send_buffer_size(send_buf as usize);
+    if let Some(size) = buffer_size(send_buf) {
+        let _ = sock.set_send_buffer_size(size);
     }
-    if recv_buf > 0 {
-        let _ = sock.set_recv_buffer_size(recv_buf as usize);
+    if let Some(size) = buffer_size(recv_buf) {
+        let _ = sock.set_recv_buffer_size(size);
     }
     Ok(())
 }
@@ -836,6 +845,14 @@ mod tests {
 
         assert_eq!(recovered.message_size, 1472);
         assert_eq!(recovered.test_length, 30);
+    }
+
+    #[test]
+    fn test_buffer_size_is_clamped() {
+        assert_eq!(buffer_size(0), None);
+        assert_eq!(buffer_size(-1), None);
+        assert_eq!(buffer_size(65536), Some(65536));
+        assert_eq!(buffer_size(i32::MAX), Some(MAX_SOCKET_BUFFER as usize));
     }
 
     #[test]

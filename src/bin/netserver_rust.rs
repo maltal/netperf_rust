@@ -12,17 +12,19 @@ use std::sync::{Arc, Mutex};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
-    let port = if let Some(p) = parse_args(args) {
-        p
-    } else {
+    let Some(opts) = parse_args(args) else {
         return Ok(());
     };
 
     print_banner("netserver_rust");
-    let addr_v6: SocketAddr = format!("[::]:{}", port).parse().unwrap();
-    let addr_v4: SocketAddr = format!("0.0.0.0:{}", port).parse().unwrap();
-
-    let listener = create_listener(addr_v6).or_else(|_| create_listener(addr_v4))?;
+    let listener = match opts.listen_ip {
+        Some(ip) => create_listener(SocketAddr::new(ip, opts.port))?,
+        None => {
+            let addr_v6 = SocketAddr::new(IpAddr::from([0u16; 8]), opts.port);
+            let addr_v4 = SocketAddr::new(IpAddr::from([0u8; 4]), opts.port);
+            create_listener(addr_v6).or_else(|_| create_listener(addr_v4))?
+        }
+    };
 
     println!("Netserver listening on {}", listener.local_addr()?);
 
@@ -179,22 +181,41 @@ fn print_usage() {
         "  -p <port>   Port to listen on (default: {})",
         NETPERF_PORT
     );
+    println!("  -L <addr>   Local address to listen on (default: all addresses)");
     println!("  -V          Print version");
     println!("  -h, --help  Print this help message");
 }
 
-fn parse_args(args: Vec<String>) -> Option<u16> {
-    let mut port = NETPERF_PORT;
+#[derive(Debug, PartialEq)]
+struct ServerOptions {
+    port: u16,
+    /// Address to listen on; `None` means every interface.
+    listen_ip: Option<IpAddr>,
+}
+
+fn parse_args(args: Vec<String>) -> Option<ServerOptions> {
+    let mut opts = ServerOptions {
+        port: NETPERF_PORT,
+        listen_ip: None,
+    };
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "-p" => {
-                if i + 1 < args.len() {
-                    port = args[i + 1].parse().unwrap_or(NETPERF_PORT);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                let Some(port) = args.get(i + 1).and_then(|v| v.parse().ok()) else {
+                    println!("Error: -p needs a port number from 0 to 65535");
+                    return None;
+                };
+                opts.port = port;
+                i += 2;
+            }
+            "-L" => {
+                let Some(ip) = args.get(i + 1).and_then(|v| v.parse().ok()) else {
+                    println!("Error: -L needs an IP address, such as 127.0.0.1 or ::1");
+                    return None;
+                };
+                opts.listen_ip = Some(ip);
+                i += 2;
             }
             "-V" => {
                 println!("netserver_rust version 0.1.1");
@@ -211,7 +232,7 @@ fn parse_args(args: Vec<String>) -> Option<u16> {
             }
         }
     }
-    Some(port)
+    Some(opts)
 }
 
 fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -505,12 +526,9 @@ fn handle_udp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     let udp_req = UdpStreamRequest::from_spec_data(&req.test_specific_data);
     let client_ip = control_stream.peer_addr()?.ip();
 
-    let bind_addr = if udp_req.ipfamily == NF_INET6 {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let udp_socket = UdpSocket::bind(bind_addr)?;
+    // Bind to the address the client reached, not every interface.
+    let local_ip = control_stream.local_addr()?.ip().to_canonical();
+    let udp_socket = UdpSocket::bind(SocketAddr::new(local_ip, 0))?;
     apply_udp_options(&udp_socket, 0, udp_req.recv_buf_size)?;
     let data_port = udp_socket.local_addr()?.port();
 
@@ -584,12 +602,9 @@ fn handle_udp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     let udp_req = UdpRrRequest::from_spec_data(&req.test_specific_data);
     let client_ip = control_stream.peer_addr()?.ip();
 
-    let bind_addr = if udp_req.ipfamily == NF_INET6 {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let udp_socket = UdpSocket::bind(bind_addr)?;
+    // Bind to the address the client reached, not every interface.
+    let local_ip = control_stream.local_addr()?.ip().to_canonical();
+    let udp_socket = UdpSocket::bind(SocketAddr::new(local_ip, 0))?;
     apply_udp_options(&udp_socket, udp_req.send_buf_size, udp_req.recv_buf_size)?;
     let data_port = udp_socket.local_addr()?.port();
 
@@ -1105,8 +1120,9 @@ mod tests {
     #[test]
     fn test_parse_args_default() {
         let args = vec!["netserver_rust".to_string()];
-        let port = parse_args(args).unwrap();
-        assert_eq!(port, NETPERF_PORT);
+        let opts = parse_args(args).unwrap();
+        assert_eq!(opts.port, NETPERF_PORT);
+        assert_eq!(opts.listen_ip, None);
     }
 
     #[test]
@@ -1116,8 +1132,31 @@ mod tests {
             "-p".to_string(),
             "12345".to_string(),
         ];
-        let port = parse_args(args).unwrap();
-        assert_eq!(port, 12345);
+        let opts = parse_args(args).unwrap();
+        assert_eq!(opts.port, 12345);
+    }
+
+    #[test]
+    fn test_parse_args_listen_address() {
+        let args = ["netserver_rust", "-L", "127.0.0.1", "-p", "0"]
+            .map(String::from)
+            .to_vec();
+        let opts = parse_args(args).unwrap();
+        assert_eq!(opts.listen_ip, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(opts.port, 0);
+    }
+
+    #[test]
+    fn test_parse_args_rejects_bad_values() {
+        for bad in [
+            &["netserver_rust", "-p", "99999"][..],
+            &["netserver_rust", "-p"],
+            &["netserver_rust", "-L", "not-an-ip"],
+            &["netserver_rust", "-L"],
+        ] {
+            let args = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(args).is_none(), "accepted {:?}", bad);
+        }
     }
 
     #[test]
