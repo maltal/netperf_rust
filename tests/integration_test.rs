@@ -390,3 +390,66 @@ fn test_graceful_shutdown_on_sigterm() {
     }
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+/// Regression test for issue #13: a client that stalls on the data
+/// connection can't keep a test running past its length. The server must
+/// still answer the results request shortly after the test should end.
+#[test]
+fn test_stalled_data_connections_end_on_time() {
+    use netperf_rust::*;
+    use std::time::Instant;
+
+    let _guard = match TEST_MUTEX.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let _server = NetserverRust::start();
+
+    let rr = TcpRrRequest {
+        request_size: 64,
+        response_size: 64,
+        test_length: 1,
+        ..Default::default()
+    }
+    .to_spec_data();
+    let maerts = TcpStreamRequest {
+        receive_size: 65536,
+        test_length: 1,
+        ..Default::default()
+    }
+    .to_spec_data();
+
+    for (name, request_type, spec, port_index) in [
+        ("TCP_RR", DO_TCP_RR, rr, 5),
+        ("TCP_CRR", DO_TCP_CRR, rr, 5),
+        ("TCP_MAERTS", DO_TCP_MAERTS, maerts, 6),
+    ] {
+        let mut control = TcpStream::connect(("127.0.0.1", NetserverRust::BIND_PORT))
+            .expect("connect to netserver");
+        let mut req = NetperfRequest::default();
+        req.request_type = request_type;
+        req.test_specific_data = spec;
+        send_request(&mut control, &req).unwrap();
+        let res = recv_response(&mut control).unwrap();
+        let port = res.test_specific_data[port_index] as u16;
+
+        // Open the data connection, then go silent: send nothing (RR, CRR)
+        // and read nothing (MAERTS).
+        let _stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+        let started = Instant::now();
+        thread::sleep(Duration::from_millis(1500));
+        send_request(&mut control, &NetperfRequest::default()).unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        recv_response(&mut control)
+            .unwrap_or_else(|e| panic!("{}: no results after stalling: {}", name, e));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{}: results took {:?}",
+            name,
+            started.elapsed()
+        );
+    }
+}

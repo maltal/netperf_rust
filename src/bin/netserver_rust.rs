@@ -122,6 +122,19 @@ struct ConnectionLimiter {
     max_per_ip: usize,
 }
 
+/// The address a connection counts against for the per-IP cap. An IPv6
+/// host usually controls a whole /64, so IPv6 clients are grouped by that
+/// prefix; IPv4 (including IPv4-mapped IPv6) uses the full address.
+fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
+        }
+        v4 => v4,
+    }
+}
+
 /// A taken connection slot. Dropping it gives the slot back.
 struct ConnectionSlot {
     limiter: ConnectionLimiter,
@@ -148,6 +161,7 @@ impl ConnectionLimiter {
     }
 
     fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionSlot> {
+        let ip = limit_key(ip);
         let mut counts = self.lock();
         let for_ip = counts.per_ip.get(&ip).copied().unwrap_or(0);
         if counts.total >= self.max_total || for_ip >= self.max_per_ip {
@@ -333,6 +347,35 @@ fn handle_client(stream: &mut TcpStream) -> std::io::Result<()> {
 /// connects would hold its handler thread and connection slot forever.
 const DATA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Read and write timeout on data connections. A client that stops sending
+/// (or, for TCP_MAERTS, stops reading) can't block a handler for longer than
+/// this before the test deadline is checked again.
+const DATA_IO_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long past its test length a transaction may run before the server
+/// gives up on it.
+const DATA_OVERRUN_GRACE: Duration = Duration::from_secs(2);
+
+/// Puts a data connection in blocking mode with short I/O timeouts.
+fn set_data_timeouts(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(DATA_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(DATA_IO_TIMEOUT))
+}
+
+/// True for the errors a read or write returns when its timeout expires.
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// True once a test that started at `start` has run past its length plus
+/// the grace period, or the server is shutting down.
+fn test_overrun(start: Instant, test_duration: Duration) -> bool {
+    start.elapsed() >= test_duration + DATA_OVERRUN_GRACE || shutting_down()
+}
+
 /// True if `addr` is on the same host as the client's control connection.
 /// Data connections and datagrams from any other address are ignored, so a
 /// third party can't hijack a test or use the server to send traffic to
@@ -385,7 +428,9 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     // Set up data connection
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     let data_port = data_listener.local_addr()?.port();
 
@@ -405,6 +450,7 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     // Accept data connection
     let client_ip = control_stream.peer_addr()?.ip();
     let mut data_stream = accept_data_connection(&data_listener, client_ip, DATA_ACCEPT_TIMEOUT)?;
+    set_data_timeouts(&data_stream)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -483,7 +529,9 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     let tcp_req = TcpRrRequest::from_spec_data(&req.test_specific_data);
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     let data_port = data_listener.local_addr()?.port();
 
@@ -502,6 +550,7 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     let client_ip = control_stream.peer_addr()?.ip();
     let mut data_stream = accept_data_connection(&data_listener, client_ip, DATA_ACCEPT_TIMEOUT)?;
+    set_data_timeouts(&data_stream)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -539,7 +588,7 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
             match data_stream.read(&mut buf[read..req_size]) {
                 Ok(0) => break,
                 Ok(n) => read += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(ref e) if is_timeout(e) && !test_overrun(start, test_duration) => continue,
                 Err(_) => break,
             }
         }
@@ -748,7 +797,9 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     let tcp_req = TcpStreamRequest::from_spec_data(&req.test_specific_data);
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     let data_port = data_listener.local_addr()?.port();
 
@@ -767,6 +818,7 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     let client_ip = control_stream.peer_addr()?.ip();
     let mut data_stream = accept_data_connection(&data_listener, client_ip, DATA_ACCEPT_TIMEOUT)?;
+    set_data_timeouts(&data_stream)?;
     apply_tcp_options(
         &data_stream,
         tcp_req.send_buf_size,
@@ -798,7 +850,7 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
                 bytes_sent += n as u64;
                 send_calls += 1;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(ref e) if is_timeout(e) => continue,
             Err(_) => break,
         }
     }
@@ -833,7 +885,9 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
     let client_ip = control_stream.peer_addr()?.ip();
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     data_listener.set_nonblocking(true)?;
     let data_port = data_listener.local_addr()?.port();
@@ -883,7 +937,7 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
             }
             Err(_) => break,
         };
-        if !from_client(&addr, client_ip) {
+        if !from_client(&addr, client_ip) || set_data_timeouts(&data_stream).is_err() {
             continue;
         }
         let _ = apply_tcp_options(
@@ -899,7 +953,7 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
             match data_stream.read(&mut buf[read..req_size]) {
                 Ok(0) => break,
                 Ok(n) => read += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(ref e) if is_timeout(e) && !test_overrun(start, test_duration) => continue,
                 Err(_) => break,
             }
         }
@@ -938,7 +992,9 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     let client_ip = control_stream.peer_addr()?.ip();
 
     let local_addr = control_stream.local_addr()?;
-    let bind_addr = SocketAddr::new(local_addr.ip(), 0);
+    // Canonical form: Windows can't bind an IPv6 socket to an IPv4-mapped
+    // address, which is what a dual-stack listener reports for IPv4 clients.
+    let bind_addr = SocketAddr::new(local_addr.ip().to_canonical(), 0);
     let data_listener = TcpListener::bind(bind_addr)?;
     data_listener.set_nonblocking(true)?;
     let data_port = data_listener.local_addr()?.port();
@@ -1064,6 +1120,32 @@ mod tests {
 
         drop(a1);
         assert!(limiter.try_acquire(c).is_some(), "slot freed on drop");
+    }
+
+    #[test]
+    fn test_limiter_groups_ipv6_by_64() {
+        let limiter = ConnectionLimiter::new(10, 2);
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:2:abcd:1:2:3".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let _a = limiter.try_acquire(a).unwrap();
+        let _b = limiter.try_acquire(b).unwrap();
+        assert!(limiter.try_acquire(c).is_none(), "same /64 shares the cap");
+        assert!(
+            limiter.try_acquire(other).is_some(),
+            "another /64 has its own"
+        );
+    }
+
+    #[test]
+    fn test_limit_key() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(limit_key(v4), v4);
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(limit_key(mapped), v4);
+        let v6: IpAddr = "2001:db8:a:b:1:2:3:4".parse().unwrap();
+        assert_eq!(limit_key(v6), "2001:db8:a:b::".parse::<IpAddr>().unwrap());
     }
 
     #[test]
