@@ -273,7 +273,7 @@ fn parse_args(args: Vec<String>) -> Option<ServerOptions> {
                 i += 2;
             }
             "-V" => {
-                println!("netserver_rust version 0.1.1");
+                println!("netserver_rust version {}", env!("CARGO_PKG_VERSION"));
                 return None;
             }
             "-h" | "--help" => {
