@@ -671,13 +671,13 @@ pub fn parse_units(s: &str) -> Option<u64> {
         }
     }
 
-    num_str.parse::<u64>().ok().map(|n| {
-        if last_char == 'k' || last_char == 'm' || last_char == 'g' {
-            n * multiplier / 8 // bits to bytes
-        } else {
-            n * multiplier
-        }
-    })
+    // Values too large for a u64 are rejected rather than wrapped.
+    let bytes = num_str.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    if last_char == 'k' || last_char == 'm' || last_char == 'g' {
+        Some(bytes / 8) // bits to bytes
+    } else {
+        Some(bytes)
+    }
 }
 
 pub fn parse_sizespec(s: &str) -> (Option<u64>, Option<u64>) {
@@ -848,6 +848,8 @@ mod tests {
         assert_eq!(parse_units("1m"), Some(1000000 / 8));
         assert_eq!(parse_units("1g"), Some(1000000000 / 8));
         assert_eq!(parse_units("invalid"), None);
+        assert_eq!(parse_units("99999999999G"), None);
+        assert_eq!(parse_units("18446744073709551615"), Some(u64::MAX));
     }
 
     #[test]
