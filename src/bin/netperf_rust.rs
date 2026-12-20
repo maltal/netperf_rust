@@ -154,7 +154,11 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
         match test_args[i].as_str() {
             "-m" => {
                 if i + 1 < test_args.len() {
-                    msg_size = parse_units(&test_args[i + 1]).unwrap_or(32768) as usize;
+                    let Some(val) = parse_units(&test_args[i + 1]) else {
+                        println!("Error: invalid size for -m: {}", test_args[i + 1]);
+                        return None;
+                    };
+                    msg_size = clamp_usize(val);
                     i += 2;
                 } else {
                     i += 1;
@@ -162,7 +166,11 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
             }
             "-M" => {
                 if i + 1 < test_args.len() {
-                    remote_msg_size = parse_units(&test_args[i + 1]).unwrap_or(0) as i32;
+                    let Some(val) = parse_units(&test_args[i + 1]) else {
+                        println!("Error: invalid size for -M: {}", test_args[i + 1]);
+                        return None;
+                    };
+                    remote_msg_size = clamp_i32(val);
                     i += 2;
                 } else {
                     i += 1;
@@ -170,12 +178,16 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
             }
             "-r" => {
                 if i + 1 < test_args.len() {
+                    if !is_valid_sizespec(&test_args[i + 1]) {
+                        println!("Error: invalid sizes for -r: {}", test_args[i + 1]);
+                        return None;
+                    }
                     let (req, res) = parse_sizespec(&test_args[i + 1]);
                     if let Some(val) = req {
-                        request_size = val as i32;
+                        request_size = clamp_i32(val);
                     }
                     if let Some(val) = res {
-                        response_size = val as i32;
+                        response_size = clamp_i32(val);
                     }
                     i += 2;
                 } else {
@@ -184,12 +196,20 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
             }
             "-s" => {
                 if i + 1 < test_args.len() {
+                    if !is_valid_sizespec(&test_args[i + 1]) {
+                        println!(
+                            "Error: invalid sizes for {}: {}",
+                            test_args[i],
+                            test_args[i + 1]
+                        );
+                        return None;
+                    }
                     let (s, r) = parse_sizespec(&test_args[i + 1]);
                     if let Some(val) = s {
-                        local_send_buf = val as i32;
+                        local_send_buf = clamp_i32(val);
                     }
                     if let Some(val) = r {
-                        local_recv_buf = val as i32;
+                        local_recv_buf = clamp_i32(val);
                     }
                     i += 2;
                 } else {
@@ -198,12 +218,20 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
             }
             "-S" => {
                 if i + 1 < test_args.len() {
+                    if !is_valid_sizespec(&test_args[i + 1]) {
+                        println!(
+                            "Error: invalid sizes for {}: {}",
+                            test_args[i],
+                            test_args[i + 1]
+                        );
+                        return None;
+                    }
                     let (s, r) = parse_sizespec(&test_args[i + 1]);
                     if let Some(val) = s {
-                        remote_send_buf = val as i32;
+                        remote_send_buf = clamp_i32(val);
                     }
                     if let Some(val) = r {
-                        remote_recv_buf = val as i32;
+                        remote_recv_buf = clamp_i32(val);
                     }
                     i += 2;
                 } else {
@@ -227,7 +255,7 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
         }
     }
 
-    Some(TestOptions {
+    let opts = TestOptions {
         host,
         duration,
         test_type,
@@ -242,7 +270,95 @@ fn parse_args(args: Vec<String>) -> Option<TestOptions> {
         remote_recv_buf,
         no_delay,
         remote_msg_size,
-    })
+    };
+    if let Err(msg) = validate_options(&opts) {
+        println!("Error: {}", msg);
+        return None;
+    }
+    Some(opts)
+}
+
+/// Longest test the server runs; it treats longer requests as 10 seconds.
+const MAX_DURATION_SECS: i32 = 3599;
+/// Largest send size for stream tests.
+const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// Largest request, response and remote receive size the server accepts for
+/// TCP tests; it treats larger values as 1 byte.
+const MAX_TCP_TRANSFER_SIZE: i32 = 1024 * 1024;
+/// Largest UDP payload over IPv4.
+const MAX_UDP_PAYLOAD: i32 = 65507;
+/// Largest socket buffer size accepted.
+const MAX_SOCKET_BUFFER: i32 = 1024 * 1024 * 1024;
+
+/// True if every non-empty part of a sizespec such as `16K,32K` parses.
+fn is_valid_sizespec(spec: &str) -> bool {
+    spec.split(',')
+        .all(|part| part.is_empty() || parse_units(part).is_some())
+}
+
+fn clamp_i32(val: u64) -> i32 {
+    i32::try_from(val).unwrap_or(i32::MAX)
+}
+
+fn clamp_usize(val: u64) -> usize {
+    usize::try_from(val).unwrap_or(usize::MAX)
+}
+
+/// Checks that every option is in a range the client and server can handle,
+/// so bad input gets a clear error instead of a crash or a silently changed
+/// test.
+fn validate_options(opts: &TestOptions) -> Result<(), String> {
+    let is_udp = opts.test_type.starts_with("UDP");
+    if !(1..=MAX_DURATION_SECS).contains(&opts.duration) {
+        return Err(format!(
+            "-l must be between 1 and {} seconds",
+            MAX_DURATION_SECS
+        ));
+    }
+    let max_msg = if is_udp {
+        MAX_UDP_PAYLOAD as usize
+    } else {
+        MAX_MESSAGE_SIZE
+    };
+    if !(1..=max_msg).contains(&opts.msg_size) {
+        return Err(format!("-m must be between 1 and {} bytes", max_msg));
+    }
+    if !(0..=MAX_TCP_TRANSFER_SIZE).contains(&opts.remote_msg_size) {
+        return Err(format!(
+            "-M must be at most {} bytes",
+            MAX_TCP_TRANSFER_SIZE
+        ));
+    }
+    let max_rr = if is_udp {
+        MAX_UDP_PAYLOAD
+    } else {
+        MAX_TCP_TRANSFER_SIZE
+    };
+    for (name, size) in [
+        ("request", opts.request_size),
+        ("response", opts.response_size),
+    ] {
+        if !(1..=max_rr).contains(&size) {
+            return Err(format!(
+                "-r {} size must be between 1 and {} bytes",
+                name, max_rr
+            ));
+        }
+    }
+    for (flag, size) in [
+        ("-s", opts.local_send_buf),
+        ("-s", opts.local_recv_buf),
+        ("-S", opts.remote_send_buf),
+        ("-S", opts.remote_recv_buf),
+    ] {
+        if !(0..=MAX_SOCKET_BUFFER).contains(&size) {
+            return Err(format!(
+                "{} buffer sizes must be at most {} bytes",
+                flag, MAX_SOCKET_BUFFER
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct TestOptions {
@@ -915,6 +1031,46 @@ fn run_tcp_cc(opts: &TestOptions) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("netperf_rust")
+            .chain(list.iter().copied())
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn test_rejects_out_of_range_sizes() {
+        // Each of these used to panic or abort the client (issue #5).
+        assert!(parse_args(args(&["-t", "UDP_RR", "--", "-r", "3000000000,1"])).is_none());
+        assert!(parse_args(args(&["-t", "TCP_RR", "--", "-r", "1,3000000000"])).is_none());
+        assert!(parse_args(args(&["-t", "TCP_STREAM", "--", "-m", "64G"])).is_none());
+        assert!(parse_args(args(&["--", "-m", "99999999999G"])).is_none());
+        assert!(parse_args(args(&["-t", "TCP_RR", "--", "-r", "2M,1"])).is_none());
+        assert!(parse_args(args(&["-t", "UDP_STREAM", "--", "-m", "65508"])).is_none());
+        assert!(parse_args(args(&["--", "-s", "4G"])).is_none());
+        assert!(parse_args(args(&["--", "-M", "2M"])).is_none());
+        assert!(parse_args(args(&["--", "-m", "lots"])).is_none());
+        assert!(parse_args(args(&["-t", "TCP_RR", "--", "-r", "1,x"])).is_none());
+    }
+
+    #[test]
+    fn test_rejects_out_of_range_duration() {
+        assert!(parse_args(args(&["-l", "0"])).is_none());
+        assert!(parse_args(args(&["-l", "-5"])).is_none());
+        assert!(parse_args(args(&["-l", "3600"])).is_none());
+        assert!(parse_args(args(&["-l", "3599"])).is_some());
+    }
+
+    #[test]
+    fn test_accepts_limits() {
+        let opts = parse_args(args(&["-t", "TCP_RR", "--", "-r", "1M,1M", "-s", "1G"])).unwrap();
+        assert_eq!(opts.request_size, 1024 * 1024);
+        let opts = parse_args(args(&["-t", "UDP_RR", "--", "-r", "65507,65507"])).unwrap();
+        assert_eq!(opts.response_size, 65507);
+        let opts = parse_args(args(&["--", "-m", "16M"])).unwrap();
+        assert_eq!(opts.msg_size, 16 * 1024 * 1024);
+    }
 
     #[test]
     fn test_parse_args_global() {
