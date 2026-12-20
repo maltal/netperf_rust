@@ -287,8 +287,6 @@ const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 const MAX_TCP_TRANSFER_SIZE: i32 = 1024 * 1024;
 /// Largest UDP payload over IPv4.
 const MAX_UDP_PAYLOAD: i32 = 65507;
-/// Largest socket buffer size accepted.
-const MAX_SOCKET_BUFFER: i32 = 1024 * 1024 * 1024;
 
 /// True if every non-empty part of a sizespec such as `16K,32K` parses.
 fn is_valid_sizespec(spec: &str) -> bool {
@@ -1048,7 +1046,7 @@ mod tests {
         assert!(parse_args(args(&["--", "-m", "99999999999G"])).is_none());
         assert!(parse_args(args(&["-t", "TCP_RR", "--", "-r", "2M,1"])).is_none());
         assert!(parse_args(args(&["-t", "UDP_STREAM", "--", "-m", "65508"])).is_none());
-        assert!(parse_args(args(&["--", "-s", "4G"])).is_none());
+        assert!(parse_args(args(&["--", "-s", "65M"])).is_none());
         assert!(parse_args(args(&["--", "-M", "2M"])).is_none());
         assert!(parse_args(args(&["--", "-m", "lots"])).is_none());
         assert!(parse_args(args(&["-t", "TCP_RR", "--", "-r", "1,x"])).is_none());
@@ -1064,7 +1062,7 @@ mod tests {
 
     #[test]
     fn test_accepts_limits() {
-        let opts = parse_args(args(&["-t", "TCP_RR", "--", "-r", "1M,1M", "-s", "1G"])).unwrap();
+        let opts = parse_args(args(&["-t", "TCP_RR", "--", "-r", "1M,1M", "-s", "64M"])).unwrap();
         assert_eq!(opts.request_size, 1024 * 1024);
         let opts = parse_args(args(&["-t", "UDP_RR", "--", "-r", "65507,65507"])).unwrap();
         assert_eq!(opts.response_size, 65507);

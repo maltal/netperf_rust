@@ -30,6 +30,7 @@ Start the server to listen for incoming test requests.
 
 **Options:**
 - `-p <port>`: Port to listen on (default: 12865).
+- `-L <addr>`: Local IP address to listen on (default: all addresses). Use this to keep the server off public interfaces.
 - `-V`: Print version information.
 - `-h, --help`: Print help message.
 
