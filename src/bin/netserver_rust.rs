@@ -6,6 +6,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 fn main() -> std::io::Result<()> {
@@ -24,29 +26,29 @@ fn main() -> std::io::Result<()> {
 
     println!("Netserver listening on {}", listener.local_addr()?);
 
-    // Security: Connection limiting
-    let max_connections = 64;
-    let connections = Arc::new(Mutex::new(0));
+    let limiter = ConnectionLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
 
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
-                let conn_count = connections.clone();
-                {
-                    let mut count = conn_count.lock().unwrap();
-                    if *count >= max_connections {
-                        eprintln!("Max connections reached, rejecting client");
+                let peer_ip = match stream.peer_addr() {
+                    Ok(addr) => addr.ip(),
+                    Err(e) => {
+                        eprintln!("Error reading peer address: {}", e);
                         continue;
                     }
-                    *count += 1;
-                }
+                };
+                let Some(slot) = limiter.try_acquire(peer_ip) else {
+                    eprintln!("Connection limit reached, rejecting client {}", peer_ip);
+                    continue;
+                };
 
                 thread::spawn(move || {
+                    // Held until the thread ends, even if the handler panics.
+                    let _slot = slot;
                     if let Err(e) = handle_client(&mut stream) {
                         eprintln!("Error handling client: {}", e);
                     }
-                    let mut count = conn_count.lock().unwrap();
-                    *count -= 1;
                 });
             }
             Err(e) => {
@@ -56,6 +58,118 @@ fn main() -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Most control connections served at once.
+const MAX_CONNECTIONS: usize = 64;
+/// Most control connections served at once for one client IP, so a single
+/// host can't take every slot.
+const MAX_CONNECTIONS_PER_IP: usize = 8;
+/// How long a client has to send each complete control request. Without a
+/// limit, a client that connects and sends nothing (or trickles bytes) holds
+/// its slot forever.
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct ConnectionCounts {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// Limits concurrent control connections, overall and per client IP.
+#[derive(Clone)]
+struct ConnectionLimiter {
+    counts: Arc<Mutex<ConnectionCounts>>,
+    max_total: usize,
+    max_per_ip: usize,
+}
+
+/// A taken connection slot. Dropping it gives the slot back.
+struct ConnectionSlot {
+    limiter: ConnectionLimiter,
+    ip: IpAddr,
+}
+
+impl ConnectionLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Self {
+        ConnectionLimiter {
+            counts: Arc::new(Mutex::new(ConnectionCounts::default())),
+            max_total,
+            max_per_ip,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionCounts> {
+        // The counts stay consistent even if a holder panicked.
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionSlot> {
+        let mut counts = self.lock();
+        let for_ip = counts.per_ip.get(&ip).copied().unwrap_or(0);
+        if counts.total >= self.max_total || for_ip >= self.max_per_ip {
+            return None;
+        }
+        counts.total += 1;
+        counts.per_ip.insert(ip, for_ip + 1);
+        Some(ConnectionSlot {
+            limiter: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut counts = self.limiter.lock();
+        counts.total = counts.total.saturating_sub(1);
+        if let Some(n) = counts.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                counts.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Reads one control request, failing with `TimedOut` unless the whole
+/// request arrives within `timeout`.
+fn recv_request_within(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> std::io::Result<NetperfRequest> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 8 + MAXSPECDATA * 4];
+    let mut filled = 0;
+    let result = loop {
+        if filled == buf.len() {
+            break Ok(NetperfRequest::from_bytes(&buf));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "client did not send a complete request in time",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed mid-request",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    stream.set_read_timeout(None)?;
+    result
 }
 
 fn print_usage() {
@@ -115,7 +229,7 @@ fn create_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 
 fn handle_client(stream: &mut TcpStream) -> std::io::Result<()> {
     loop {
-        let req = match recv_request(stream) {
+        let req = match recv_request_within(stream, CONTROL_REQUEST_TIMEOUT) {
             Ok(req) => req,
             Err(_) => return Ok(()), // Connection closed
         };
@@ -256,7 +370,7 @@ fn handle_tcp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
     );
 
     // Send results
-    let _result_req = match recv_request(control_stream) {
+    let _result_req = match recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT) {
         Ok(req) => req,
         Err(e) => return Err(e),
     };
@@ -351,7 +465,7 @@ fn handle_tcp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     let elapsed = start.elapsed().as_secs_f32();
 
-    let _result_req = match recv_request(control_stream) {
+    let _result_req = match recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT) {
         Ok(req) => req,
         Err(e) => return Err(e),
     };
@@ -427,7 +541,7 @@ fn handle_udp_stream(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
         bytes_received, elapsed
     );
 
-    let _result_req = match recv_request(control_stream) {
+    let _result_req = match recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT) {
         Ok(req) => req,
         Err(e) => return Err(e),
     };
@@ -519,7 +633,7 @@ fn handle_udp_rr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
 
     let elapsed = start.elapsed().as_secs_f32();
 
-    let _result_req = match recv_request(control_stream) {
+    let _result_req = match recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT) {
         Ok(req) => req,
         Err(e) => return Err(e),
     };
@@ -597,7 +711,7 @@ fn handle_tcp_maerts(control_stream: &mut TcpStream, req: &NetperfRequest) -> st
 
     let elapsed = start.elapsed().as_secs_f32();
 
-    let _result_req = match recv_request(control_stream) {
+    let _result_req = match recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT) {
         Ok(req) => req,
         Err(e) => return Err(e),
     };
@@ -699,7 +813,7 @@ fn handle_tcp_crr(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::
 
     let elapsed = start.elapsed().as_secs_f32();
 
-    let _result_req = match recv_request(control_stream) {
+    let _result_req = match recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT) {
         Ok(req) => req,
         Err(e) => return Err(e),
     };
@@ -771,7 +885,7 @@ fn handle_tcp_cc(control_stream: &mut TcpStream, req: &NetperfRequest) -> std::i
     let elapsed = start.elapsed().as_secs_f32();
 
     // Send results
-    let _result_req = recv_request(control_stream)?;
+    let _result_req = recv_request_within(control_stream, CONTROL_REQUEST_TIMEOUT)?;
 
     let mut results = TcpCcResults::default();
     results.trans_received = trans_received;
@@ -794,7 +908,9 @@ mod tests {
     fn test_accept_data_connection_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let start = Instant::now();
-        let err = accept_data_connection(&listener, Duration::from_millis(200)).unwrap_err();
+        let err = accept_data_connection(&listener, Duration::from_millis(200))
+            .err()
+            .expect("should time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
     }
@@ -816,6 +932,83 @@ mod tests {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
         ));
         drop(client.join().unwrap());
+    }
+
+    #[test]
+    fn test_limiter_caps_per_ip_and_total() {
+        let limiter = ConnectionLimiter::new(3, 2);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        let c: IpAddr = "192.0.2.3".parse().unwrap();
+
+        let a1 = limiter.try_acquire(a).expect("first slot for a");
+        let _a2 = limiter.try_acquire(a).expect("second slot for a");
+        assert!(limiter.try_acquire(a).is_none(), "per-IP cap");
+        let _b1 = limiter.try_acquire(b).expect("slot for b");
+        assert!(limiter.try_acquire(c).is_none(), "total cap");
+
+        drop(a1);
+        assert!(limiter.try_acquire(c).is_some(), "slot freed on drop");
+    }
+
+    #[test]
+    fn test_limiter_releases_slot_when_thread_panics() {
+        let limiter = ConnectionLimiter::new(1, 1);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let slot = limiter.try_acquire(ip).unwrap();
+        let handle = thread::spawn(move || {
+            let _slot = slot;
+            panic!("handler failed");
+        });
+        assert!(handle.join().is_err());
+        assert!(limiter.try_acquire(ip).is_some());
+    }
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn test_recv_request_within_times_out_when_idle() {
+        let (_client, mut server) = connected_pair();
+        let err = recv_request_within(&mut server, Duration::from_millis(200))
+            .err()
+            .expect("should time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn test_recv_request_within_times_out_on_slow_drip() {
+        let (mut client, mut server) = connected_pair();
+        let dripper = thread::spawn(move || {
+            for _ in 0..10 {
+                if client.write_all(&[0u8]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let start = Instant::now();
+        let err = recv_request_within(&mut server, Duration::from_millis(300))
+            .err()
+            .expect("should time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(900));
+        drop(server);
+        dripper.join().unwrap();
+    }
+
+    #[test]
+    fn test_recv_request_within_reads_full_request() {
+        let (mut client, mut server) = connected_pair();
+        let mut req = NetperfRequest::default();
+        req.request_type = DO_TCP_RR;
+        send_request(&mut client, &req).unwrap();
+        let got = recv_request_within(&mut server, Duration::from_secs(5)).unwrap();
+        assert_eq!(got.request_type, DO_TCP_RR);
     }
 
     #[test]

@@ -33,6 +33,8 @@ Start the server to listen for incoming test requests.
 - `-V`: Print version information.
 - `-h, --help`: Print help message.
 
+**Limits:** the server serves at most 64 clients at once, and at most 8 from any one IP address. A client must send each control request within 30 seconds, and must open the data connection within 10 seconds of the server offering it, or the server closes the connection.
+
 ### netperf_rust
 
 Run tests against a `netserver_rust` instance.
