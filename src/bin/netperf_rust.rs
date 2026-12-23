@@ -397,6 +397,63 @@ fn run_test(opts: TestOptions) -> std::io::Result<()> {
     }
 }
 
+/// How long the client waits for each reply on the control connection.
+/// Without a limit, a server that stops answering would leave the client
+/// hanging forever.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read and write timeout on data connections, so a stalled server can't
+/// block the client for longer than this before the test deadline is
+/// checked again.
+const DATA_IO_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long past the test length a transaction may take before the client
+/// gives up on it.
+const DATA_OVERRUN_GRACE: Duration = Duration::from_secs(2);
+
+/// Opens the control connection with read and write timeouts.
+fn connect_control(opts: &TestOptions) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    stream.set_read_timeout(Some(CONTROL_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
+    Ok(stream)
+}
+
+/// True for the errors a read or write returns when its timeout expires.
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Receives a control response, turning a timeout into a clear error.
+fn await_response(stream: &mut TcpStream) -> std::io::Result<NetperfResponse> {
+    recv_response(stream).map_err(|e| {
+        if is_timeout(&e) {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "server did not respond within {} seconds",
+                    CONTROL_TIMEOUT.as_secs()
+                ),
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// Gives a data connection short read and write timeouts.
+fn set_data_timeouts(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(DATA_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(DATA_IO_TIMEOUT))
+}
+
+/// True once a test that started at `start` has run past its length plus
+/// the grace period.
+fn test_overrun(start: Instant, test_duration: Duration) -> bool {
+    start.elapsed() >= test_duration + DATA_OVERRUN_GRACE
+}
+
 /// The server's address for the data connection: the same IP the control
 /// connection reached, with the port the server offered. Reusing the control
 /// connection's IP (rather than looking the host name up again) means the
@@ -415,7 +472,7 @@ fn data_address(control_stream: &TcpStream, data_port: i32) -> std::io::Result<S
 }
 
 fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -436,7 +493,7 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = tcp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != TCP_STREAM_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -449,6 +506,7 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
     let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to data port {}", data_port);
     let mut data_stream = TcpStream::connect(data_addr)?;
+    set_data_timeouts(&data_stream)?;
     apply_tcp_options(
         &data_stream,
         opts.local_send_buf,
@@ -466,7 +524,7 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
             Ok(n) => {
                 bytes_sent += n as u64;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(ref e) if is_timeout(e) => {
                 thread::sleep(Duration::from_millis(1));
             }
             Err(e) => {
@@ -488,7 +546,7 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != TCP_STREAM_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());
@@ -505,7 +563,7 @@ fn run_tcp_stream(opts: &TestOptions) -> std::io::Result<()> {
 }
 
 fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -523,7 +581,7 @@ fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = tcp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != TCP_RR_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -536,6 +594,7 @@ fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
     let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to data port {}", data_port);
     let mut data_stream = TcpStream::connect(data_addr)?;
+    set_data_timeouts(&data_stream)?;
     apply_tcp_options(
         &data_stream,
         opts.local_send_buf,
@@ -561,7 +620,7 @@ fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
             match data_stream.read(&mut buf[read..res_size]) {
                 Ok(0) => break,
                 Ok(n) => read += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(ref e) if is_timeout(e) && !test_overrun(start, test_duration) => continue,
                 Err(_) => break,
             }
         }
@@ -581,7 +640,7 @@ fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != TCP_RR_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());
@@ -598,7 +657,7 @@ fn run_tcp_rr(opts: &TestOptions) -> std::io::Result<()> {
 }
 
 fn run_udp_stream(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -613,7 +672,7 @@ fn run_udp_stream(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = udp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != UDP_STREAM_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -662,7 +721,7 @@ fn run_udp_stream(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != UDP_STREAM_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());
@@ -681,7 +740,7 @@ fn run_udp_stream(opts: &TestOptions) -> std::io::Result<()> {
 }
 
 fn run_udp_rr(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -698,7 +757,7 @@ fn run_udp_rr(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = udp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != UDP_RR_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -754,7 +813,7 @@ fn run_udp_rr(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != UDP_RR_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());
@@ -771,7 +830,7 @@ fn run_udp_rr(opts: &TestOptions) -> std::io::Result<()> {
 }
 
 fn run_tcp_maerts(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -788,7 +847,7 @@ fn run_tcp_maerts(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = tcp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != TCP_MAERTS_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -801,6 +860,7 @@ fn run_tcp_maerts(opts: &TestOptions) -> std::io::Result<()> {
     let data_addr = data_address(&control_stream, data_port)?;
     println!("Connecting to data port {}", data_port);
     let mut data_stream = TcpStream::connect(data_addr)?;
+    set_data_timeouts(&data_stream)?;
     apply_tcp_options(
         &data_stream,
         opts.local_send_buf,
@@ -841,7 +901,7 @@ fn run_tcp_maerts(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != TCP_MAERTS_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());
@@ -858,7 +918,7 @@ fn run_tcp_maerts(opts: &TestOptions) -> std::io::Result<()> {
 }
 
 fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -876,7 +936,7 @@ fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = tcp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != TCP_CRR_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -903,6 +963,7 @@ fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
                 continue;
             }
         };
+        set_data_timeouts(&data_stream)?;
         apply_tcp_options(
             &data_stream,
             opts.local_send_buf,
@@ -941,7 +1002,7 @@ fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != TCP_CRR_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());
@@ -958,7 +1019,7 @@ fn run_tcp_crr(opts: &TestOptions) -> std::io::Result<()> {
 }
 
 fn run_tcp_cc(opts: &TestOptions) -> std::io::Result<()> {
-    let mut control_stream = TcpStream::connect(format!("{}:{}", opts.host, opts.port))?;
+    let mut control_stream = connect_control(opts)?;
     println!("Connected to control port on {}", opts.host);
 
     let mut req = NetperfRequest::default();
@@ -974,7 +1035,7 @@ fn run_tcp_cc(opts: &TestOptions) -> std::io::Result<()> {
     req.test_specific_data = tcp_req.to_spec_data();
 
     send_request(&mut control_stream, &req)?;
-    let res = recv_response(&mut control_stream)?;
+    let res = await_response(&mut control_stream)?;
 
     if res.response_type != TCP_CC_RESPONSE {
         println!("Unexpected response type: {}", res.response_type);
@@ -1018,7 +1079,7 @@ fn run_tcp_cc(opts: &TestOptions) -> std::io::Result<()> {
     let result_req = NetperfRequest::default();
     send_request(&mut control_stream, &result_req)?;
 
-    let res_final = recv_response(&mut control_stream)?;
+    let res_final = await_response(&mut control_stream)?;
     if res_final.response_type != TCP_CC_RESULTS {
         println!("Unexpected results type: {}", res_final.response_type);
         return Ok(());

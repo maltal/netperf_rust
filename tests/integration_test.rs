@@ -453,3 +453,77 @@ fn test_stalled_data_connections_end_on_time() {
         );
     }
 }
+
+/// Regression test for issue #17: the client must give up, with an error,
+/// when the server stops answering, instead of hanging forever.
+#[test]
+fn test_client_times_out_on_unresponsive_server() {
+    use netperf_rust::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    // A fake server that reads the request and then, depending on `offer_data`,
+    // either never replies or offers a data port, accepts the data
+    // connection and never answers on it.
+    fn fake_server(offer_data: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut control, _) = listener.accept().unwrap();
+            let _req = recv_request(&mut control).unwrap();
+            let mut keep = Vec::new();
+            if offer_data {
+                let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut res = NetperfResponse::default();
+                res.response_type = TCP_RR_RESPONSE;
+                res.test_specific_data = TcpRrResponse {
+                    data_port_number: data.local_addr().unwrap().port() as i32,
+                    ..Default::default()
+                }
+                .to_spec_data();
+                send_response(&mut control, &res).unwrap();
+                keep.push(data.accept().unwrap().0);
+            }
+            thread::sleep(Duration::from_secs(40));
+            drop((control, keep));
+        });
+        port
+    }
+
+    let runs: Vec<_> = [false, true]
+        .into_iter()
+        .map(|offer_data| {
+            let port = fake_server(offer_data).to_string();
+            thread::spawn(move || {
+                let started = Instant::now();
+                let out = Command::new(env!("CARGO_BIN_EXE_netperf_rust"))
+                    .args(["-H", "127.0.0.1", "-p", &port, "-l", "1", "-t", "TCP_RR"])
+                    .output()
+                    .unwrap();
+                (offer_data, started.elapsed(), out)
+            })
+        })
+        .collect();
+
+    for run in runs {
+        let (offer_data, elapsed, out) = run.join().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "client should fail (offer_data={})",
+            offer_data
+        );
+        assert!(
+            stderr.contains("did not respond"),
+            "unexpected error (offer_data={}): {}",
+            offer_data,
+            stderr
+        );
+        assert!(
+            elapsed < Duration::from_secs(25),
+            "client took {:?} (offer_data={})",
+            elapsed,
+            offer_data
+        );
+    }
+}

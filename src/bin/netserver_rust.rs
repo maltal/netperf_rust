@@ -34,6 +34,7 @@ fn main() -> std::io::Result<()> {
     if let Err(e) = ctrlc::set_handler(|| SHUTDOWN.store(true, Ordering::SeqCst)) {
         eprintln!("Warning: can't handle Ctrl-C/SIGTERM: {}", e);
     }
+    let mut rejections = RejectionLog::default();
     // Poll for connections so a shutdown request is noticed promptly.
     listener.set_nonblocking(true)?;
 
@@ -51,7 +52,7 @@ fn main() -> std::io::Result<()> {
         };
         let peer_ip = peer.ip();
         let Some(slot) = limiter.try_acquire(peer_ip) else {
-            eprintln!("Connection limit reached, rejecting client {}", peer_ip);
+            rejections.record(peer_ip, Instant::now());
             continue;
         };
         // Some platforms hand out accepted sockets in non-blocking mode.
@@ -97,6 +98,41 @@ fn shutting_down() -> bool {
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How long a shutdown waits for running tests to report their results.
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
+
+/// Shortest gap between two "connection limit reached" log lines, so a
+/// client that keeps reconnecting can't grow the log without limit.
+const REJECTION_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Logs rejected connections at most once per `REJECTION_LOG_INTERVAL`,
+/// counting the ones it leaves out.
+#[derive(Default)]
+struct RejectionLog {
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RejectionLog {
+    /// Records a rejection and returns the line it logged, if any.
+    fn record(&mut self, ip: IpAddr, now: Instant) -> Option<String> {
+        if let Some(last) = self.last_logged {
+            if now.duration_since(last) < REJECTION_LOG_INTERVAL {
+                self.suppressed += 1;
+                return None;
+            }
+        }
+        let mut line = format!("Connection limit reached, rejecting client {}", ip);
+        if self.suppressed > 0 {
+            line.push_str(&format!(
+                " ({} more rejected since the last message)",
+                self.suppressed
+            ));
+        }
+        eprintln!("{}", line);
+        self.last_logged = Some(now);
+        self.suppressed = 0;
+        Some(line)
+    }
+}
 
 /// Most control connections served at once.
 const MAX_CONNECTIONS: usize = 64;
@@ -1136,6 +1172,21 @@ mod tests {
             limiter.try_acquire(other).is_some(),
             "another /64 has its own"
         );
+    }
+
+    #[test]
+    fn test_rejection_log_is_rate_limited() {
+        let mut log = RejectionLog::default();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let t0 = Instant::now();
+        assert!(log.record(ip, t0).is_some(), "first rejection is logged");
+        for i in 1..=1000 {
+            assert!(log.record(ip, t0 + Duration::from_millis(i)).is_none());
+        }
+        let line = log
+            .record(ip, t0 + REJECTION_LOG_INTERVAL + Duration::from_secs(1))
+            .expect("logged again after the interval");
+        assert!(line.contains("1000 more rejected"), "{}", line);
     }
 
     #[test]
