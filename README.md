@@ -132,6 +132,7 @@ Common targets:
 - `x86_64-unknown-linux-gnu` (64-bit Linux)
 - `aarch64-unknown-linux-gnu` (64-bit ARM Linux)
 - `x86_64-pc-windows-msvc` (64-bit Windows)
+- `aarch64-apple-darwin` (Apple Silicon macOS)
 
 ## License
 
